@@ -1,0 +1,4 @@
+INSERT INTO mesas (id, nombre, sector, estado)
+SELECT gen_random_uuid(), 'Mesa ' || gs::text, 'Salón', 'libre'::enum_mesa_estado
+FROM generate_series(13,30) gs
+ON CONFLICT (nombre) DO NOTHING;

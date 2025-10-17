@@ -1,0 +1,2 @@
+CREATE INDEX IF NOT EXISTS ix_ventas_fecha ON ventas(fecha DESC);
+CREATE INDEX IF NOT EXISTS ix_ventas_cliente ON ventas(cliente_id);

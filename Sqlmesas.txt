@@ -1,0 +1,235 @@
+-- ============================================================
+-- POS Bar/Pizzería - Plan B (SQL directo)
+-- Mesas, Pedidos, PedidoDetalles + alter a Ventas y Productos
+-- Idempotente: seguro para ejecutar varias veces
+-- ============================================================
+
+BEGIN;
+
+-- 0) Extensión para UUID generado en DB
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+-- 1) Tipos ENUM seguros (si no existen)
+DO $$
+BEGIN
+  -- enum para estado de mesa
+  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'enum_mesa_estado') THEN
+    CREATE TYPE enum_mesa_estado AS ENUM ('libre','ocupada','reservada');
+  END IF;
+
+  -- enum para tipo de pedido
+  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'enum_pedido_tipo') THEN
+    CREATE TYPE enum_pedido_tipo AS ENUM ('mostrador','mesa','delivery');
+  END IF;
+
+  -- enum para estado de pedido
+  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'enum_pedido_estado') THEN
+    CREATE TYPE enum_pedido_estado AS ENUM ('abierto','en_preparacion','listo','entregado','cobrado','cancelado');
+  END IF;
+END $$;
+
+-- 2) Tabla Mesas
+CREATE TABLE IF NOT EXISTS mesas (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  nombre TEXT NOT NULL,
+  sector TEXT,
+  estado enum_mesa_estado NOT NULL DEFAULT 'libre',
+  mozo_id UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- índice único por nombre de mesa (evita duplicados para semillas)
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind = 'i' AND c.relname = 'uq_mesas_nombre'
+  ) THEN
+    CREATE UNIQUE INDEX uq_mesas_nombre ON mesas (nombre);
+  END IF;
+END $$;
+
+-- 3) Tabla Pedidos
+CREATE TABLE IF NOT EXISTS pedidos (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tipo enum_pedido_tipo NOT NULL,
+  mesa_id UUID NULL REFERENCES mesas(id) ON UPDATE CASCADE ON DELETE SET NULL,
+  cliente_id UUID NULL,
+  estado enum_pedido_estado NOT NULL DEFAULT 'abierto',
+  delivery_telefono TEXT,
+  delivery_direccion TEXT,
+  delivery_referencia TEXT,
+  repartidor_id UUID NULL,
+  costo_envio INTEGER NOT NULL DEFAULT 0, -- Gs
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  closed_at TIMESTAMPTZ NULL
+);
+
+-- índices operativos
+CREATE INDEX IF NOT EXISTS ix_pedidos_tipo_estado ON pedidos (tipo, estado);
+CREATE INDEX IF NOT EXISTS ix_pedidos_mesa ON pedidos (mesa_id);
+CREATE INDEX IF NOT EXISTS ix_pedidos_created ON pedidos (created_at);
+
+-- 4) Tabla PedidoDetalles
+CREATE TABLE IF NOT EXISTS pedido_detalles (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  pedido_id UUID NOT NULL REFERENCES pedidos(id) ON UPDATE CASCADE ON DELETE CASCADE,
+  producto_id UUID NOT NULL,  -- FK opcional a productos (ver comentario más abajo)
+  nombre TEXT NOT NULL,
+  cantidad INTEGER NOT NULL CHECK (cantidad > 0),
+  precio_unitario INTEGER NOT NULL CHECK (precio_unitario >= 0),
+  subtotal INTEGER NOT NULL CHECK (subtotal >= 0),
+  notas TEXT,
+  parent_id UUID NULL REFERENCES pedido_detalles(id) ON UPDATE CASCADE ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS ix_pedido_detalles_pedido ON pedido_detalles (pedido_id);
+CREATE INDEX IF NOT EXISTS ix_pedido_detalles_parent ON pedido_detalles (parent_id);
+
+-- (OPCIONAL) Si querés forzar FK a productos y SABÉS cómo se llama tu tabla:
+-- Descomentar UNA de estas dos líneas:
+-- ALTER TABLE pedido_detalles ADD CONSTRAINT fk_pedido_detalles_productos FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE;
+-- ALTER TABLE pedido_detalles ADD CONSTRAINT fk_pedido_detalles_productos_camel FOREIGN KEY (producto_id) REFERENCES "Productos"(id) ON UPDATE CASCADE;
+
+-- 5) ALTER Ventas: agregar pedido_id y costo_envio
+--    Cubrimos ambos nombres: ventas y "Ventas"
+DO $$
+BEGIN
+  -- ventas en minúsculas
+  IF to_regclass('public.ventas') IS NOT NULL THEN
+    -- columnas
+    ALTER TABLE public.ventas
+      ADD COLUMN IF NOT EXISTS pedido_id UUID NULL,
+      ADD COLUMN IF NOT EXISTS costo_envio INTEGER NOT NULL DEFAULT 0;
+
+    -- índice
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind = 'i' AND c.relname = 'ix_ventas_pedido'
+    ) THEN
+      CREATE INDEX ix_ventas_pedido ON public.ventas (pedido_id);
+    END IF;
+
+    -- FK a pedidos (si no existe)
+    IF NOT EXISTS (
+      SELECT 1
+      FROM pg_constraint
+      WHERE conname = 'fk_ventas_pedido'
+    ) THEN
+      ALTER TABLE public.ventas
+        ADD CONSTRAINT fk_ventas_pedido
+        FOREIGN KEY (pedido_id) REFERENCES public.pedidos(id)
+        ON UPDATE CASCADE ON DELETE SET NULL;
+    END IF;
+  END IF;
+
+  -- "Ventas" con mayúscula
+  IF to_regclass('public."Ventas"') IS NOT NULL THEN
+    ALTER TABLE public."Ventas"
+      ADD COLUMN IF NOT EXISTS pedido_id UUID NULL,
+      ADD COLUMN IF NOT EXISTS costo_envio INTEGER NOT NULL DEFAULT 0;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind = 'i' AND c.relname = 'ix_Ventas_pedido'
+    ) THEN
+      CREATE INDEX "ix_Ventas_pedido" ON public."Ventas" (pedido_id);
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM pg_constraint
+      WHERE conname = 'fk_Ventas_pedido'
+    ) THEN
+      ALTER TABLE public."Ventas"
+        ADD CONSTRAINT fk_Ventas_pedido
+        FOREIGN KEY (pedido_id) REFERENCES public.pedidos(id)
+        ON UPDATE CASCADE ON DELETE SET NULL;
+    END IF;
+  END IF;
+END $$;
+
+-- 6) ALTER Productos: agregar categoria, barcode, es_rapido + índices
+--    Soportamos productos y "Productos"
+DO $$
+BEGIN
+  -- productos
+  IF to_regclass('public.productos') IS NOT NULL THEN
+    ALTER TABLE public.productos
+      ADD COLUMN IF NOT EXISTS categoria TEXT NULL,
+      ADD COLUMN IF NOT EXISTS barcode TEXT NULL,
+      ADD COLUMN IF NOT EXISTS es_rapido BOOLEAN NOT NULL DEFAULT FALSE;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind = 'i' AND c.relname = 'ix_productos_barcode'
+    ) THEN
+      CREATE INDEX ix_productos_barcode ON public.productos (barcode);
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind = 'i' AND c.relname = 'ix_productos_categoria'
+    ) THEN
+      CREATE INDEX ix_productos_categoria ON public.productos (categoria);
+    END IF;
+  END IF;
+
+  -- "Productos"
+  IF to_regclass('public."Productos"') IS NOT NULL THEN
+    ALTER TABLE public."Productos"
+      ADD COLUMN IF NOT EXISTS categoria TEXT NULL,
+      ADD COLUMN IF NOT EXISTS barcode TEXT NULL,
+      ADD COLUMN IF NOT EXISTS es_rapido BOOLEAN NOT NULL DEFAULT FALSE;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind = 'i' AND c.relname = 'ix_Productos_barcode'
+    ) THEN
+      CREATE INDEX "ix_Productos_barcode" ON public."Productos" (barcode);
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind = 'i' AND c.relname = 'ix_Productos_categoria'
+    ) THEN
+      CREATE INDEX "ix_Productos_categoria" ON public."Productos" (categoria);
+    END IF;
+  END IF;
+END $$;
+
+-- 7) VISTA de apoyo: mesas + pedido abierto (si existe)
+CREATE OR REPLACE VIEW vw_mesas_con_pedido_abierto AS
+SELECT
+  m.id AS mesa_id,
+  m.nombre AS mesa_nombre,
+  m.estado AS mesa_estado,
+  p.id AS pedido_abierto_id,
+  p.created_at AS pedido_abierto_desde
+FROM mesas m
+LEFT JOIN LATERAL (
+  SELECT p1.*
+  FROM pedidos p1
+  WHERE p1.mesa_id = m.id AND p1.tipo = 'mesa' AND p1.estado = 'abierto'
+  ORDER BY p1.created_at DESC
+  LIMIT 1
+) p ON TRUE;
+
+-- 8) Seed opcional de mesas (Mesa 1..12) sin duplicar
+INSERT INTO mesas (id, nombre, sector, estado)
+SELECT gen_random_uuid(), 'Mesa ' || gs::text, 'Salón', 'libre'::enum_mesa_estado
+FROM generate_series(1,12) gs
+ON CONFLICT (nombre) DO NOTHING;
+
+COMMIT;
+
+-- ============================================================
+-- NOTAS:
+-- * Descuento de stock: lo más simple es hacerlo al facturar (en /ventas).
+-- * Si necesitás VentaDetalles y no lo tenés aún, decime y te paso tabla/índices.
+-- * Para FK a productos en pedido_detalles, descomentá la línea que corresponda.
+-- ============================================================

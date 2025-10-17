@@ -1,0 +1,27 @@
+BEGIN;
+
+-- 0) Quitar FK si existiera
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_pedido_detalles_productos') THEN
+    ALTER TABLE pedido_detalles DROP CONSTRAINT fk_pedido_detalles_productos;
+  END IF;
+END $$;
+
+-- 1) Permitir nulos temporalmente
+ALTER TABLE pedido_detalles ALTER COLUMN producto_id DROP NOT NULL;
+
+-- 2) Quitar valores (para evitar el cast)
+UPDATE pedido_detalles SET producto_id = NULL;
+
+-- 3) Re-crear la columna con TYPE integer
+ALTER TABLE pedido_detalles DROP COLUMN producto_id;
+ALTER TABLE pedido_detalles ADD COLUMN producto_id integer; -- (SIN NOT NULL, para no romper filas antiguas)
+
+-- 4) (Opcional) añadir FK
+ALTER TABLE pedido_detalles
+  ADD CONSTRAINT fk_pedido_detalles_productos
+  FOREIGN KEY (producto_id) REFERENCES productos(id)
+  ON UPDATE CASCADE ON DELETE RESTRICT;
+
+COMMIT;

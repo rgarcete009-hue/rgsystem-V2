@@ -1,0 +1,24 @@
+ALTER TYPE enum_pedido_tipo ADD VALUE 'terraza';
+
+
+
+-- 1. Habilitar extensión para UUID v4
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- 2. Crear tabla terrazas
+CREATE TABLE terrazas (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  nombre VARCHAR(100) NOT NULL UNIQUE,
+  estado VARCHAR(20) DEFAULT 'libre', -- 'libre' o 'ocupada'
+  capacidad INT,
+  created_at TIMESTAMP DEFAULT NOW(),
+  updated_at TIMESTAMP DEFAULT NOW()
+);
+
+-- 3. Insertar 25 registros (T1 a T25)
+INSERT INTO terrazas (nombre)
+SELECT 'T' || i FROM generate_series(1, 25) AS s(i);
+
+-- 4. Agregar columna terraza_id a tabla pedidos
+ALTER TABLE pedidos
+ADD COLUMN terraza_id UUID REFERENCES terrazas(id);
